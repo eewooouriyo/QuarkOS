@@ -1,0 +1,31 @@
+/build/
+/build/*
+*.img
+*.bin
+*.iso
+*.raw
+
+# Assembler/linker outputs
+*.o
+*.obj
+*.lst
+*.map
+
+# NASM/assembly temporary outputs
+*.bz2
+*.gz
+
+# Python / tools
+__pycache__/
+*.pyc
+
+# Editor / IDE
+.DS_Store
+.vscode/
+.idea/
+*.swp
+Thumbs.db
+
+# Temp / logs
+/tmp/
+*.log
