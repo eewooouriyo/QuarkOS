@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """
 build.py - QuarkOS disk image builder
 
@@ -14,8 +13,9 @@ Requirements:
 - i686-elf-ld
 
 Disk layout:
-- Sector 0: Bootloader (512 bytes).
-- Sectors 1-127: QuarkOS kernel.
+- LBA 0: Bootloader (512 bytes).
+- LBA 1: Start of QuarkOS kernel.
+- LBA 1-127: Reserved kernel area.
 - Sector size: 512 bytes.
 - Kernel load address: 0x10000.
 
@@ -32,7 +32,6 @@ Architecture:
 - 32-bit protected mode kernel
 """
 
-
 from pathlib import Path
 import shutil
 import subprocess
@@ -40,12 +39,12 @@ import sys
 
 ROOT = Path(__file__).resolve().parent
 OUT = ROOT / "build"
-
 OUT.mkdir(exist_ok=True)
 
 SECTOR = 512
+KERNEL_SECTORS = 127
+KERNEL_MAX = KERNEL_SECTORS * SECTOR
 IMAGE_SECTORS = 128
-KERNEL_MAX = 127 * SECTOR
 
 BOOT_SOURCE = ROOT / "boot.asm"
 KERNEL_SOURCE = ROOT / "kernel.c"
@@ -53,8 +52,8 @@ KERNEL_SOURCE = ROOT / "kernel.c"
 BOOT_BIN = OUT / "boot.bin"
 KERNEL_OBJ = OUT / "kernel.o"
 KERNEL_BIN = OUT / "kernel.bin"
-
 IMAGE = OUT / "QuarkOS.img"
+
 
 def find_tool(*names):
     for name in names:
@@ -63,42 +62,40 @@ def find_tool(*names):
             return path
     return None
 
+
 def run(cmd):
     print(">>>", " ".join(map(str, cmd)))
     result = subprocess.run(cmd, cwd=ROOT)
 
     if result.returncode != 0:
-        raise SystemExit(
-            f"\nERROR: comando fallido: {cmd[0]}"
-        )
+        raise SystemExit(f"Command failed: {cmd[0]}")
+
 
 def assemble_boot():
     nasm = find_tool("nasm")
 
     if not nasm:
-        raise SystemExit("ERROR: NASM no encontrado.")
+        raise SystemExit("ERROR: NASM not found.")
 
     if not BOOT_SOURCE.exists():
-        raise SystemExit("ERROR: falta boot.asm")
+        raise SystemExit("ERROR: boot.asm not found.")
 
     run([
-        nasm,
-        "-f", "bin",
+        nasm, "-f", "bin",
         str(BOOT_SOURCE),
         "-o", str(BOOT_BIN)
     ])
+
 
 def compile_kernel():
     gcc = find_tool("i686-elf-gcc")
     ld = find_tool("i686-elf-ld")
 
     if not gcc or not ld:
-        raise SystemExit(
-            "ERROR: faltan i686-elf-gcc o i686-elf-ld."
-        )
+        raise SystemExit("ERROR: i686-elf toolchain not found.")
 
     if not KERNEL_SOURCE.exists():
-        raise SystemExit("ERROR: falta kernel.c")
+        raise SystemExit("ERROR: kernel.c not found.")
 
     run([
         gcc,
@@ -121,68 +118,70 @@ def compile_kernel():
         "-o", str(KERNEL_BIN)
     ])
 
+
 def validate():
     if not BOOT_BIN.exists():
-        raise SystemExit("ERROR: boot.bin no existe.")
+        raise SystemExit("ERROR: boot.bin missing.")
 
     if not KERNEL_BIN.exists():
-        raise SystemExit("ERROR: kernel.bin no existe.")
+        raise SystemExit("ERROR: kernel.bin missing.")
 
     boot = BOOT_BIN.read_bytes()
     kernel = KERNEL_BIN.read_bytes()
 
     if len(boot) != SECTOR:
         raise SystemExit(
-            f"boot.bin debe medir 512 bytes. Actual: {len(boot)}"
+            f"boot.bin must be 512 bytes (got {len(boot)})."
         )
 
     if boot[510:512] != b"\x55\xAA":
-        raise SystemExit("ERROR: firma de arranque 0x55AA incorrecta.")
+        raise SystemExit("Invalid boot signature.")
 
-    if len(kernel) == 0:
-        raise SystemExit("ERROR: kernel.bin está vacío.")
+    if not kernel:
+        raise SystemExit("ERROR: kernel.bin is empty.")
 
     if len(kernel) > KERNEL_MAX:
         raise SystemExit(
-            f"Kernel demasiado grande: {len(kernel)} bytes. "
-            f"Máximo: {KERNEL_MAX}"
+            f"Kernel too large: {len(kernel)} bytes. "
+            f"Maximum: {KERNEL_MAX}."
         )
 
-    print("\nValidación correcta.")
+    print("\nValidation successful.")
     print("Bootloader:", len(boot), "bytes")
     print("Kernel:", len(kernel), "bytes")
 
-def build_image():
-    image_size = IMAGE_SECTORS * SECTOR
 
+def build_image():
     with IMAGE.open("wb") as f:
-        f.write(b"\x00" * image_size)
+        f.write(b"\x00" * (IMAGE_SECTORS * SECTOR))
 
     with IMAGE.open("r+b") as f:
-        # Sector 0: Bootloader
+        # LBA 0: Bootloader
         f.seek(0)
         f.write(BOOT_BIN.read_bytes())
 
-        # Sector 1: Kernel
+        # LBA 1: Kernel
         f.seek(SECTOR)
         f.write(KERNEL_BIN.read_bytes())
 
-    print("\nImagen creada:", IMAGE)
-    print("Tamaño:", image_size, "bytes")
+    print("\nImage created:", IMAGE)
+    print("Image size:", IMAGE.stat().st_size, "bytes")
+
 
 def main():
-    print("==========================")
-    print("       QuarkOS Builder")
-    print("          v0.0.2")
-    print("==========================\n")
+    print("========================")
+    print("    QuarkOS Builder")
+    print("========================\n")
 
     assemble_boot()
     compile_kernel()
     validate()
     build_image()
 
-    print("\nBUILD COMPLETADO")
-    print("Archivo:", IMAGE)
+    print("\nBUILD COMPLETED")
+    print("Output:", IMAGE)
+
 
 if __name__ == "__main__":
     main()
+
