@@ -1,116 +1,188 @@
 #!/usr/bin/env python3
 """
-build.py - build the D-OS disk image
+build.py - QuarkOS disk image builder
 
 Behavior:
-- If NASM is available in PATH, assemble the ASM sources into binary blobs.
-- If NASM is not available, the script will look for prebuilt binaries in build/:
-  stage1.bin, stage2.bin, kernel.bin. This allows running the image builder on
-  machines without NASM as long as you supply the assembled binaries.
+- Uses NASM to assemble boot.asm into boot.bin.
+- Uses i686-elf-gcc to compile kernel.c into kernel.o.
+- Uses i686-elf-ld to generate kernel.bin.
+- Creates a bootable QuarkOS disk image.
 
-- Stage1 must be exactly 512 bytes and must include the 0x55AA boot signature.
-- Stage2 must fit within 32 sectors (32 * 512 = 16384 bytes).
-- Kernel must fit within 64 sectors (64 * 512 = 32768 bytes).
+Requirements:
+- NASM
+- i686-elf-gcc
+- i686-elf-ld
 
-Output: build/D-OS-1.0.img
+Disk layout:
+- Sector 0: Bootloader (512 bytes).
+- Sectors 1-127: QuarkOS kernel.
+- Sector size: 512 bytes.
+- Kernel load address: 0x10000.
+
+Validation:
+- Bootloader must be exactly 512 bytes.
+- Bootloader must contain the 0x55AA boot signature.
+- Kernel must not exceed 127 sectors.
+
+Output:
+- build/QuarkOS.img
+
+Architecture:
+- x86 (i686)
+- 32-bit protected mode kernel
 """
+
 
 from pathlib import Path
 import shutil
 import subprocess
 import sys
 
-ROOT = Path(__file__).resolve().parents[0]
-OUT = ROOT / 'build'
+ROOT = Path(__file__).resolve().parent
+OUT = ROOT / "build"
+
 OUT.mkdir(exist_ok=True)
 
 SECTOR = 512
-STAGE2_SECTORS = 32
-KERNEL_SECTORS = 64
-STAGE2_MAX = STAGE2_SECTORS * SECTOR
-KERNEL_MAX = KERNEL_SECTORS * SECTOR
+IMAGE_SECTORS = 128
+KERNEL_MAX = 127 * SECTOR
 
-SRC_FILES = [
-    ('dcms_stage1.asm', 'stage1.bin'),
-    ('dcms_stage2.asm', 'stage2.bin'),
-    ('dos_kernel.asm', 'kernel.bin'),
-]
+BOOT_SOURCE = ROOT / "boot.asm"
+KERNEL_SOURCE = ROOT / "kernel.c"
 
+BOOT_BIN = OUT / "boot.bin"
+KERNEL_OBJ = OUT / "kernel.o"
+KERNEL_BIN = OUT / "kernel.bin"
+
+IMAGE = OUT / "QuarkOS.img"
+
+def find_tool(*names):
+    for name in names:
+        path = shutil.which(name)
+        if path:
+            return path
+    return None
 
 def run(cmd):
-    print('>>>', ' '.join(cmd))
-    res = subprocess.run(cmd)
-    if res.returncode != 0:
-        raise SystemExit(f"Command failed: {' '.join(cmd)}")
+    print(">>>", " ".join(map(str, cmd)))
+    result = subprocess.run(cmd, cwd=ROOT)
 
+    if result.returncode != 0:
+        raise SystemExit(
+            f"\nERROR: comando fallido: {cmd[0]}"
+        )
 
-def assemble_with_nasm(nasm_path):
-    for src, dst in SRC_FILES:
-        src_path = ROOT / src
-        out_path = OUT / dst
-        if not src_path.exists():
-            raise SystemExit(f"Source file not found: {src_path}")
-        run([nasm_path, '-f', 'bin', str(src_path), '-o', str(out_path)])
+def assemble_boot():
+    nasm = find_tool("nasm")
 
+    if not nasm:
+        raise SystemExit("ERROR: NASM no encontrado.")
 
-def ensure_binaries(nasm_path=None):
-    # If nasm available, assemble; otherwise expect prebuilt binaries in build/
-    if nasm_path:
-        assemble_with_nasm(nasm_path)
-    else:
-        print('nasm not found: expecting prebuilt binaries in build/')
-        for _, dst in SRC_FILES:
-            if not (OUT / dst).exists():
-                raise SystemExit(f"Missing binary {dst} in build/. To build from sources install nasm or provide the binaries.")
+    if not BOOT_SOURCE.exists():
+        raise SystemExit("ERROR: falta boot.asm")
 
+    run([
+        nasm,
+        "-f", "bin",
+        str(BOOT_SOURCE),
+        "-o", str(BOOT_BIN)
+    ])
 
-def validate_and_pad():
-    s1 = (OUT / 'stage1.bin').read_bytes()
-    if len(s1) != SECTOR:
-        raise SystemExit(f"stage1.bin must be exactly {SECTOR} bytes (got {len(s1)})")
-    if s1[-2:] != b'\x55\xAA':
-        raise SystemExit("stage1.bin missing boot signature 0x55AA")
+def compile_kernel():
+    gcc = find_tool("i686-elf-gcc")
+    ld = find_tool("i686-elf-ld")
 
-    s2 = (OUT / 'stage2.bin').read_bytes()
-    if len(s2) > STAGE2_MAX:
-        raise SystemExit(f"stage2.bin ({len(s2)} bytes) exceeds reserved area ({STAGE2_MAX} bytes)")
+    if not gcc or not ld:
+        raise SystemExit(
+            "ERROR: faltan i686-elf-gcc o i686-elf-ld."
+        )
 
-    k = (OUT / 'kernel.bin').read_bytes()
-    if len(k) > KERNEL_MAX:
-        raise SystemExit(f"kernel.bin ({len(k)} bytes) exceeds reserved area ({KERNEL_MAX} bytes)")
+    if not KERNEL_SOURCE.exists():
+        raise SystemExit("ERROR: falta kernel.c")
 
-    # No need to pad stage2/kernel on disk write; we'll write them into fixed LBA spaces
-    return len(s1), len(s2), len(k)
+    run([
+        gcc,
+        "-m32",
+        "-ffreestanding",
+        "-fno-pie",
+        "-fno-stack-protector",
+        "-c",
+        str(KERNEL_SOURCE),
+        "-o", str(KERNEL_OBJ)
+    ])
 
+    run([
+        ld,
+        "-m", "elf_i386",
+        "-Ttext", "0x10000",
+        "-e", "kernel_main",
+        "--oformat", "binary",
+        str(KERNEL_OBJ),
+        "-o", str(KERNEL_BIN)
+    ])
+
+def validate():
+    if not BOOT_BIN.exists():
+        raise SystemExit("ERROR: boot.bin no existe.")
+
+    if not KERNEL_BIN.exists():
+        raise SystemExit("ERROR: kernel.bin no existe.")
+
+    boot = BOOT_BIN.read_bytes()
+    kernel = KERNEL_BIN.read_bytes()
+
+    if len(boot) != SECTOR:
+        raise SystemExit(
+            f"boot.bin debe medir 512 bytes. Actual: {len(boot)}"
+        )
+
+    if boot[510:512] != b"\x55\xAA":
+        raise SystemExit("ERROR: firma de arranque 0x55AA incorrecta.")
+
+    if len(kernel) == 0:
+        raise SystemExit("ERROR: kernel.bin está vacío.")
+
+    if len(kernel) > KERNEL_MAX:
+        raise SystemExit(
+            f"Kernel demasiado grande: {len(kernel)} bytes. "
+            f"Máximo: {KERNEL_MAX}"
+        )
+
+    print("\nValidación correcta.")
+    print("Bootloader:", len(boot), "bytes")
+    print("Kernel:", len(kernel), "bytes")
 
 def build_image():
-    # choose image size: make sure it contains LBA 96 (end of kernel area)
-    total_sectors = max(100, 97)  # 100 sectors is fine for v1.0 (100*512 bytes)
-    img_path = OUT / 'D-OS-1.0.img'
-    img_path.write_bytes(b'\0' * (total_sectors * SECTOR))
+    image_size = IMAGE_SECTORS * SECTOR
 
-    with img_path.open('r+b') as f:
-        placements = [(0, 'stage1.bin'), (1, 'stage2.bin'), (33, 'kernel.bin')]
-        for lba, name in placements:
-            data = (OUT / name).read_bytes()
-            f.seek(lba * SECTOR)
-            f.write(data)
-    print('Wrote image to', img_path)
-    return img_path
+    with IMAGE.open("wb") as f:
+        f.write(b"\x00" * image_size)
 
+    with IMAGE.open("r+b") as f:
+        # Sector 0: Bootloader
+        f.seek(0)
+        f.write(BOOT_BIN.read_bytes())
+
+        # Sector 1: Kernel
+        f.seek(SECTOR)
+        f.write(KERNEL_BIN.read_bytes())
+
+    print("\nImagen creada:", IMAGE)
+    print("Tamaño:", image_size, "bytes")
 
 def main():
-    nasm = shutil.which('nasm')
-    if nasm:
-        print('Found nasm at', nasm)
-    else:
-        print('nasm not found in PATH; will attempt to use prebuilt binaries in build/')
+    print("==========================")
+    print("       QuarkOS Builder")
+    print("          v0.0.2")
+    print("==========================\n")
 
-    ensure_binaries(nasm)
-    validate_and_pad()
-    img = build_image()
-    print('Done:', img)
+    assemble_boot()
+    compile_kernel()
+    validate()
+    build_image()
 
+    print("\nBUILD COMPLETADO")
+    print("Archivo:", IMAGE)
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     main()
